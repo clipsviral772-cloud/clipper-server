@@ -1,0 +1,111 @@
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import yt_dlp
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+from yt_dlp.utils import download_range_func
+
+app = FastAPI()
+JOBS = {}
+WORK = tempfile.mkdtemp()
+MAX_LEN = 90  # seconds per clip
+MAX_UPLOAD = 300 * 1024 * 1024  # 300 MB
+SEM = threading.Semaphore(2)  # two clips at a time on a free server
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+
+
+class Req(BaseModel):
+    url: str = ""
+    upload: str = ""
+    start: float
+    end: float
+    vertical: bool = True
+    caption: str = ""
+
+
+class FindReq(BaseModel):
+    url: str = ""
+    upload: str = ""
+
+
+def add_cookies(opts, d):
+    cookies = os.environ.get("YT_COOKIES")
+    if cookies:
+        cp = os.path.join(d, "cookies.txt")
+        with open(cp, "w") as f:
+            f.write(cookies)
+        opts["cookiefile"] = cp
+
+
+def get_captions(url, d):
+    """Return [(start_seconds, text)] from the video's captions, or []."""
+    opts = {
+        "skip_download": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": ["en", "en-orig", "hi"],
+        "subtitlesformat": "json3",
+        "outtmpl": os.path.join(d, "subs.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+    }
+    add_cookies(opts, d)
+    try:
+        with yt_dlp.YoutubeDL(opts) as y:
+            y.download([url])
+    except Exception:
+        return []
+    files = sorted(glob.glob(os.path.join(d, "subs.*.json3")))
+    if not files:
+        return []
+    with open(files[0], encoding="utf-8") as f:
+        data = json.load(f)
+    out = []
+    for ev in data.get("events", []):
+        segs = ev.get("segs")
+        if not segs:
+            continue
+        text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
+        if text:
+            out.append((ev.get("tStartMs", 0) / 1000.0, text))
+    return out
+
+
+def transcript_text(segs):
+    lines, cur, buf = [], None, []
+    for t, txt in segs:
+        if cur is None:
+            cur = t
+        if t - cur >= 8 and buf:
+            lines.append("[%d] %s" % (cur, " ".join(buf)))
+            cur, buf = t, []
+        buf.append(txt)
+    if buf:
+        lines.append("[%d] %s" % (cur, " ".join(buf)))
+    return "\n".join(lines)[:120000]
+
+
+def parse_moments(out):
+    a, b = out.find("{"), out.rfind("}")
+    if a < 0 or b < a:
+        raise RuntimeError("AI gave an unreadable answer. Try again.")
+    obj = json.loads(out[a:b + 1])
+    res = []
+    for m in obj.get("moments", []):
+        try:
+            s, e = floa
